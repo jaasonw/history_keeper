@@ -138,6 +138,165 @@ await test('localSeq is assigned locally and withheld on import', async () => {
   assert.equal(seen.length, 3);
 });
 
+await test('a Chrome Sync tag yields to the real device id, and only that tag does', async () => {
+  const synced = await mk('https://cs.test/a', 'A', 4, record.CHROME_SYNC_DEVICE);
+  await db.putVisits([synced], { assignLocalSeq: true });
+  await db.putVisits([{ ...synced, deviceId: 'devB' }], { assignLocalSeq: false });
+  const conn = await db.openDb();
+  const get = (id) => db.reqToPromise(conn.transaction('visits').objectStore('visits').get(id));
+  assert.equal((await get(synced.id)).deviceId, 'devB');
+
+  await db.putVisits([{ ...synced, deviceId: 'devC' }], { assignLocalSeq: false });
+  assert.equal((await get(synced.id)).deviceId, 'devB', 'a real id is never replaced');
+
+  assert.equal(record.visitDevice({ isLocal: false }, DEVICE), record.CHROME_SYNC_DEVICE);
+  assert.equal(record.visitDevice({ isLocal: true }, DEVICE), DEVICE);
+  assert.equal(record.visitDevice({}, DEVICE), DEVICE, 'pre-115 visits carry no isLocal');
+  assert.equal(record.visitDevice(null, DEVICE), DEVICE);
+  await db.deleteVisit(synced.id); // later tests count the archive
+});
+
+await test('a re-scan retags a local row as Chrome Sync, never a peer row', async () => {
+  const own = await mk('https://cs.test/own', 'Own', 5);
+  const peer = await mk('https://cs.test/peer', 'Peer', 5, 'devB');
+  await db.putVisits([own], { assignLocalSeq: true });
+  await db.putVisits([peer], { assignLocalSeq: false });
+
+  const sync = (r) => ({ ...r, deviceId: record.CHROME_SYNC_DEVICE });
+  await db.putVisits([sync(own), sync(peer)], { assignLocalSeq: true });
+  const conn = await db.openDb();
+  const get = (id) => db.reqToPromise(conn.transaction('visits').objectStore('visits').get(id));
+  assert.equal((await get(own.id)).deviceId, record.CHROME_SYNC_DEVICE);
+  assert.equal((await get(peer.id)).deviceId, 'devB');
+
+  // A local write cannot undo the repair, and an import cannot make one.
+  await db.putVisits([own], { assignLocalSeq: true });
+  assert.equal((await get(own.id)).deviceId, record.CHROME_SYNC_DEVICE);
+  await db.putVisits([sync(peer)], { assignLocalSeq: false });
+  assert.equal((await get(peer.id)).deviceId, 'devB');
+
+  await db.deleteVisit(own.id);
+  await db.deleteVisit(peer.id);
+});
+
+await test('forgetVisitShardBookmarks clears visit shards only', async () => {
+  const conn = await db.openDb();
+  let tx = conn.transaction('imports', 'readwrite');
+  tx.objectStore('imports').put({ filename: 'devB-2026-12.ndjson', bytesConsumed: 9 });
+  tx.objectStore('imports').put({ filename: 'devB-content-001.jsonl', bytesConsumed: 9 });
+  await db.txDone(tx);
+
+  await db.forgetVisitShardBookmarks();
+  const left = await db.reqToPromise(conn.transaction('imports').objectStore('imports').getAllKeys());
+  assert.ok(!left.includes('devB-2026-12.ndjson'));
+  assert.ok(left.includes('devB-content-001.jsonl'));
+
+  tx = conn.transaction('imports', 'readwrite');
+  tx.objectStore('imports').delete('devB-content-001.jsonl');
+  await db.txDone(tx);
+});
+
+await test('device names: untrusted input is cleaned, newest stamp wins', async () => {
+  const now = 1_000_000;
+  const clean = record.cleanDeviceNames(
+    {
+      aaaaaaaa: { name: '  Laptop  ', at: 10 },
+      bbbbbbbb: 'old string form',
+      'not-an-id': { name: 'x', at: 1 },
+      cccccccc: { name: 'future', at: now + 2 * 24 * 60 * 60 * 1000 },
+      dddddddd: { name: 'x'.repeat(100), at: 5 },
+      eeeeeeee: { name: 42, at: 5 },
+      'chrome-sync': { name: 'Phone', at: 3 },
+    },
+    now,
+  );
+  assert.deepEqual(Object.keys(clean).sort(), ['aaaaaaaa', 'bbbbbbbb', 'chrome-sync', 'dddddddd']);
+  assert.equal(clean.aaaaaaaa.name, 'Laptop');
+  assert.deepEqual(clean.bbbbbbbb, { name: 'old string form', at: 0 });
+  assert.equal(clean.dddddddd.name.length, record.MAX_DEVICE_NAME);
+  assert.deepEqual(record.cleanDeviceNames(null, now), {});
+  assert.deepEqual(record.cleanDeviceNames(['x'], now), {});
+
+  const local = { aaaaaaaa: { name: 'Laptop', at: 10 }, bbbbbbbb: { name: 'Desk', at: 50 } };
+  const { names, changed } = record.mergeDeviceNames(local, {
+    aaaaaaaa: { name: 'MacBook', at: 20 }, // newer: wins
+    bbbbbbbb: { name: 'Older', at: 40 }, // older: loses
+    ffffffff: { name: '', at: 5 }, // unknown, even a clear: taken
+  });
+  assert.ok(changed);
+  assert.equal(names.aaaaaaaa.name, 'MacBook');
+  assert.equal(names.bbbbbbbb.name, 'Desk');
+  assert.deepEqual(names.ffffffff, { name: '', at: 5 });
+  assert.equal(record.mergeDeviceNames(names, names).changed, false);
+
+  // A tie settles the same way whichever side read it first.
+  const x = { id: { name: 'Alpha', at: 7 } };
+  const y = { id: { name: 'Beta', at: 7 } };
+  assert.equal(record.mergeDeviceNames({ aaaaaaaa: x.id }, { aaaaaaaa: y.id }).names.aaaaaaaa.name, 'Beta');
+  assert.equal(record.mergeDeviceNames({ aaaaaaaa: y.id }, { aaaaaaaa: x.id }).names.aaaaaaaa.name, 'Beta');
+});
+
+await test('device names: the old local label is read, and a rename replaces it', async () => {
+  const before = await db.getMeta('deviceId');
+  await db.setManyMeta({ deviceId: 'abcdef12', deviceLabel: 'Desktop', deviceNames: {} });
+  assert.deepEqual((await db.getDeviceNames()).abcdef12, { name: 'Desktop', at: 0 });
+
+  const names = await db.setDeviceName('abcdef12', ' Work PC ');
+  assert.equal(names.abcdef12.name, 'Work PC');
+  assert.ok(names.abcdef12.at > 0);
+  assert.equal((await db.getDeviceNames()).abcdef12.name, 'Work PC');
+
+  await db.setManyMeta({ deviceId: before, deviceLabel: '', deviceNames: {} });
+});
+
+await test('syncNames merges peer files and rewrites only its own, only on change', async () => {
+  const sync = await load('lib/sync.js');
+  // Just enough of the File System Access API for one flat folder.
+  const files = new Map();
+  const fileEntry = (name) => ({
+    kind: 'file',
+    getFile: async () => {
+      const text = files.get(name);
+      return { size: text.length, text: async () => text };
+    },
+    createWritable: async () => {
+      let body = '';
+      return { write: async (chunk) => void (body += chunk), close: async () => void files.set(name, body) };
+    },
+  });
+  const dir = {
+    async *entries() {
+      for (const name of files.keys()) yield [name, fileEntry(name)];
+    },
+    getFileHandle: async (name) => {
+      if (!files.has(name)) files.set(name, '');
+      return fileEntry(name);
+    },
+  };
+  const handle = { getDirectoryHandle: async () => dir };
+
+  const before = await db.getMeta('deviceId');
+  await db.setManyMeta({ deviceId: 'aaaaaaaa', deviceLabel: '', deviceNames: {}, namesExported: '' });
+  await db.setDeviceName('aaaaaaaa', 'Desktop');
+  files.set('bbbbbbbb-names.json', JSON.stringify({ names: { bbbbbbbb: { name: 'MacBook', at: 5 } } }));
+  files.set('cccccccc-names.json', '{"names": {"cccc'); // mid-download
+  files.set('aaaaaaaa-names.json', JSON.stringify({ names: { aaaaaaaa: { name: 'Stale', at: Date.now() + 60_000 } } }));
+
+  assert.equal((await sync.syncNames(handle)).namesChanged, true);
+  const names = await db.getDeviceNames();
+  assert.equal(names.bbbbbbbb.name, 'MacBook');
+  assert.equal(names.aaaaaaaa.name, 'Desktop', 'its own file is written, never read');
+  const published = JSON.parse(files.get('aaaaaaaa-names.json')).names;
+  assert.equal(published.bbbbbbbb.name, 'MacBook', 'the merged map is republished');
+  assert.ok(files.get('bbbbbbbb-names.json').includes('MacBook'), 'a peer file is left alone');
+
+  files.set('aaaaaaaa-names.json', 'untouched');
+  assert.equal((await sync.syncNames(handle)).namesChanged, false);
+  assert.equal(files.get('aaaaaaaa-names.json'), 'untouched', 'no rewrite without a change');
+
+  await db.setManyMeta({ deviceId: before, deviceLabel: '', deviceNames: {}, namesExported: '' });
+});
+
 await test('an imported record carrying a poisoned localSeq has it stripped, not kept', async () => {
   // A hand-edited or corrupted shard line could include a localSeq field. If putVisits
   // kept it, this device would believe it already exported that sequence number and
@@ -204,6 +363,25 @@ await test('deleteVisit decrements the rollup and removes empty pages', async ()
 });
 
 console.log('\nsearch.js');
+
+await test('collapseRuns folds back-to-back variants and nothing else', async () => {
+  const v = (id, title, visitTime, extra = {}) =>
+    ({ id, title, visitTime, host: 'h.test', deviceId: 'd', ...extra });
+  const min = 60_000;
+  const runs = search.collapseRuns([
+    v('a', 'Video', 10 * min),
+    v('b', 'Video', 9 * min), // variant URL a minute older
+    v('c', 'Video', 8 * min), // chained: within the gap of b, not of a
+    v('d', 'Video', 4 * min), // past the gap
+    v('e', 'Video', 4 * min, { deviceId: 'other' }),
+    v('f', '', 3 * min),
+    v('g', '', 3 * min),
+    v('h', 'Other', 3 * min),
+  ]);
+  assert.deepEqual(runs.map((r) => r.ids), [['a', 'b', 'c'], ['d'], ['e'], ['f'], ['g'], ['h']]);
+  assert.equal(runs[0].visitCount, 3);
+  assert.equal(runs[0].id, 'a', 'the newest visit represents the run');
+});
 
 await test('results come back newest first', async () => {
   const { rows } = await search.query({ limit: 10 });

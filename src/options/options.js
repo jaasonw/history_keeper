@@ -1,4 +1,4 @@
-import { getMeta, setMeta, countStore, contentStats, clearContent } from '../lib/db.js';
+import { getMeta, setMeta, countStore, contentStats, clearContent, getDeviceNames, setDeviceName } from '../lib/db.js';
 import { getPatterns, setPatterns, purgeMatching, compile } from '../lib/blocklist.js';
 import { initTheme, mountThemeToggle } from '../lib/theme.js';
 import { TEXT_ORIGINS } from '../lib/content.js';
@@ -12,8 +12,9 @@ mountThemeToggle($('theme'));
 
 async function load() {
   $('patterns').value = (await getPatterns()).join('\n');
-  $('device-id').textContent = (await getMeta('deviceId')) || '…';
-  $('device-label').value = (await getMeta('deviceLabel', '')) || '';
+  const deviceId = await getMeta('deviceId');
+  $('device-id').textContent = deviceId || '…';
+  $('device-label').value = (await getDeviceNames())[deviceId]?.name || '';
   $('snapshot-days').value = await getMeta('snapshotIntervalDays', SNAPSHOT_DEFAULT_DAYS);
 
   const [visits, pages, pending] = await Promise.all([
@@ -177,8 +178,8 @@ $('snapshot-days').addEventListener('change', async (event) => {
 });
 
 $('save-label').addEventListener('click', async () => {
-  await setMeta('deviceLabel', $('device-label').value.trim());
-  $('label-status').textContent = 'Label saved.';
+  await setDeviceName(await getMeta('deviceId'), $('device-label').value);
+  $('label-status').textContent = 'Label saved. It reaches your other devices on their next sync.';
 });
 
 $('sweep').addEventListener('click', async () => {
