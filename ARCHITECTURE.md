@@ -82,8 +82,9 @@ A `content` row, in the second database:
 | Key | Written by | Meaning |
 |---|---|---|
 | `deviceId` | worker `getDeviceId()` | 8 hex chars from `crypto.randomUUID()`. Minted once, never changes. Names this device's shards. |
-| `deviceLabel` | options page, dashboard device list | Cosmetic only. Never leaves the device. |
-| `deviceNames` | dashboard device list | `{ deviceId: nickname }` for peers. Cosmetic, local, never synced. |
+| `deviceLabel` | worker, on first run | Legacy: where this device's label lived before names synced. Read once by `getDeviceNames()` if `deviceNames` has no entry for this device; never written now. |
+| `deviceNames` | `setDeviceName()`, `syncNames()` | `{ deviceId: { name, at } }` for every device, this one included. Synced (§4.7). |
+| `namesExported` | `syncNames()` | The last body written to this device's names file, so an unchanged map is not rewritten. |
 | `seqCounter` | `putVisits`, `backfillTitle` | Monotonic counter behind `localSeq`. |
 | `lastSweepTime` | `sweep()`, `handleInstalled()` | Start of the next sweep window (minus the overlap). |
 | `lastSweepAdded` | `sweep()` | Diagnostic only. |
@@ -291,6 +292,7 @@ API against the reference before calling it, and add it to the stub in the last 
     a1b2c3d4-2026-02.ndjson
     9f8e7d6c-2026-02.ndjson     <- another device, same month, separate file
     a1b2c3d4-content-001.jsonl  <- page text, only if that opt-in is on (§4.6)
+    a1b2c3d4-names.json         <- device names as this device knows them (§4.7)
 ```
 
 One JSON object per line, terminated by `\n`. Shards rotate monthly by
@@ -383,6 +385,23 @@ at the filename filter for zero bytes read.
 the decoded text after. Tokens are recomputed locally rather than trusted, so the tokeniser
 can change without invalidating anyone's shards, and imported rows are written with
 `local: false` so they carry no `exportAt` (invariant 8).
+
+### 4.7 Device names
+
+Cosmetic, but synced. `<deviceId>-names.json` holds `{ deviceId, names }`, where `names` is
+the whole merged map `{ [deviceId]: { name, at } }` — not just this device's own label, so a
+name set on one machine reaches a machine it never syncs alongside. Single writer
+(invariant 4); unlike a shard it is **rewritten whole**, and only when its body differs from
+`namesExported`. `.json` keeps it out of both importers, older builds' included.
+
+`syncNames()` runs last in `syncNow`. Merge is per device: newest `at` wins, an equal `at`
+falls back to comparing names so every device settles on the same one, and an empty name is
+a stamped clear, so clearing syncs too. `cleanDeviceNames()` is the trust boundary: device
+ids must look like ids, names are trimmed and capped at 40 characters, at most 256 entries,
+the file at most 64 KB, and a stamp more than a day in the future is dropped — otherwise one
+bad clock or hostile file would win every later rename. A truncated file (a cloud client
+mid-download) fails `JSON.parse` and is simply read again next sync. Names reach the DOM
+only through `textContent`.
 
 ---
 

@@ -1,4 +1,4 @@
-import { getMeta, setMeta, deleteVisit, deletePage } from '../lib/db.js';
+import { getMeta, setMeta, deleteVisit, deletePage, getDeviceNames, setDeviceName } from '../lib/db.js';
 import { initTheme, mountThemeToggle } from '../lib/theme.js';
 import { CHROME_SYNC_DEVICE } from '../lib/record.js';
 import {
@@ -37,15 +37,14 @@ const state = {
   generation: 0,
   sortTouched: false,
   thisDevice: '',
-  thisLabel: '',
-  // Nicknames for peers, set here and kept here: a device's own label never leaves it,
-  // so nothing synced can name another machine.
+  // { [deviceId]: { name, at } }, this device's label included; synced (syncNames).
   deviceNames: {},
 };
 
 function deviceName(id) {
-  if (id && id === state.thisDevice) return state.thisLabel || 'this device';
-  if (state.deviceNames[id]) return state.deviceNames[id];
+  const named = state.deviceNames[id]?.name;
+  if (named) return named;
+  if (id && id === state.thisDevice) return 'this device';
   if (id === CHROME_SYNC_DEVICE) return 'via Chrome Sync';
   return id || 'unknown device';
 }
@@ -462,6 +461,7 @@ async function doSync({ interactive = false } = {}) {
         ? ` · page text ${nf.format(result.contentExported)} out, ${nf.format(result.contentImported)} in`
         : '');
     if (result.added || result.titled || result.contentImported) invalidatePageCache();
+    if (result.namesChanged) state.deviceNames = await getDeviceNames();
     await renderStats();
     await runSearch(state.page);
   } catch (err) {
@@ -613,22 +613,13 @@ $('load-devices').addEventListener('click', async () => {
     const name = document.createElement('input');
     name.type = 'text';
     name.maxLength = 40;
-    name.placeholder = own ? 'this device' : deviceName(id);
-    name.value = own ? state.thisLabel : state.deviceNames[id] || '';
+    name.placeholder = own ? 'this device' : id === CHROME_SYNC_DEVICE ? 'via Chrome Sync' : id || 'unknown';
+    name.value = state.deviceNames[id]?.name || '';
     name.title = `Device ${id || 'unknown'}`;
-    name.setAttribute('aria-label', `Nickname for device ${id || 'unknown'}`);
+    name.setAttribute('aria-label', `Name for device ${id || 'unknown'}`);
     name.disabled = !id;
     name.addEventListener('change', async () => {
-      const value = name.value.trim();
-      // The own row is the same label the options page edits, so the two stay one value.
-      if (own) {
-        state.thisLabel = value;
-        await setMeta('deviceLabel', value);
-      } else {
-        if (value) state.deviceNames[id] = value;
-        else delete state.deviceNames[id];
-        await setMeta('deviceNames', state.deviceNames);
-      }
+      state.deviceNames = await setDeviceName(id, name.value);
       await runSearch(state.page);
     });
     const badge = document.createElement('span');
@@ -649,8 +640,7 @@ initTheme();
 async function init() {
   await mountThemeToggle($('theme'));
   state.thisDevice = (await getMeta('deviceId')) || '';
-  state.thisLabel = (await getMeta('deviceLabel', '')) || '';
-  state.deviceNames = (await getMeta('deviceNames', {})) || {};
+  state.deviceNames = await getDeviceNames();
   $('device-badge').textContent = state.thisDevice || '…';
 
   await renderStats();

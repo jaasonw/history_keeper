@@ -9,6 +9,60 @@ const ARCHIVABLE_SCHEMES = new Set(['http:', 'https:', 'ftp:', 'file:']);
  */
 export const CHROME_SYNC_DEVICE = 'chrome-sync';
 
+export const MAX_DEVICE_NAME = 40;
+const DEVICE_ID_RE = /^(?:[0-9a-f]{8}|chrome-sync)$/;
+const MAX_DEVICE_NAMES = 256;
+// A peer clock a day fast is a misconfigured machine; a stamp further out than that is a
+// hostile one, which would otherwise win every later rename for as long as it pleased.
+const NAME_CLOCK_SKEW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Device names as `{ [deviceId]: { name, at } }`, from anything: a peer's names file, or
+ * a map stored by a build that kept bare strings (read as `at: 0`, so any stamped rename
+ * beats it). Untrusted input, so ids, sizes and stamps are all checked.
+ */
+export function cleanDeviceNames(raw, now) {
+  const out = {};
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return out;
+  let count = 0;
+  for (const [id, value] of Object.entries(raw)) {
+    if (count === MAX_DEVICE_NAMES) break;
+    if (!DEVICE_ID_RE.test(id)) continue;
+    const entry = typeof value === 'string' ? { name: value, at: 0 } : value;
+    if (
+      typeof entry !== 'object' ||
+      entry === null ||
+      typeof entry.name !== 'string' ||
+      !Number.isFinite(entry.at) ||
+      entry.at < 0 ||
+      entry.at > now + NAME_CLOCK_SKEW_MS
+    ) {
+      continue;
+    }
+    out[id] = { name: entry.name.trim().slice(0, MAX_DEVICE_NAME), at: entry.at };
+    count++;
+  }
+  return out;
+}
+
+/**
+ * Newest stamp wins, per device. An empty name is a stamped clear, so clearing syncs too.
+ * Equal stamps fall back to comparing names, so every device settles on the same one
+ * whichever order it read the files in.
+ */
+export function mergeDeviceNames(local, incoming) {
+  const names = { ...local };
+  let changed = false;
+  for (const [id, theirs] of Object.entries(incoming)) {
+    const mine = names[id];
+    if (!mine || theirs.at > mine.at || (theirs.at === mine.at && theirs.name > mine.name)) {
+      names[id] = theirs;
+      changed = true;
+    }
+  }
+  return { names, changed };
+}
+
 /** isLocal is absent before Chrome 115; treat that as local, as every visit was. */
 export function visitDevice(visit, deviceId) {
   return visit?.isLocal === false ? CHROME_SYNC_DEVICE : deviceId;

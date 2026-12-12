@@ -5,7 +5,7 @@
 // here may touch chrome.* APIs, so it stays usable from both contexts.
 
 import { gzip, gunzip, normaliseText, tokenise } from './content.js';
-import { hostOf, CHROME_SYNC_DEVICE } from './record.js';
+import { hostOf, CHROME_SYNC_DEVICE, cleanDeviceNames, MAX_DEVICE_NAME } from './record.js';
 
 export const DB_NAME = 'historykeeper';
 export const DB_VERSION = 1;
@@ -94,6 +94,27 @@ export async function setManyMeta(entries) {
   const store = tx.objectStore('meta');
   for (const [key, value] of Object.entries(entries)) store.put({ key, value });
   await txDone(tx);
+}
+
+/**
+ * Every known device name, this device's own label included. Names sync between devices
+ * through the sync folder (sync.js), so this map holds peers' choices as well as ours.
+ */
+export async function getDeviceNames() {
+  const names = cleanDeviceNames(await getMeta('deviceNames', {}), Date.now());
+  // Builds before names synced kept this device's label under its own key.
+  const own = await getMeta('deviceId');
+  const label = await getMeta('deviceLabel', '');
+  if (own && !names[own] && label) names[own] = { name: label.slice(0, MAX_DEVICE_NAME), at: 0 };
+  return names;
+}
+
+/** Name a device, this one or a peer. An empty name clears it, and the clear syncs. */
+export async function setDeviceName(id, name) {
+  const names = await getDeviceNames();
+  names[id] = { name: name.trim().slice(0, MAX_DEVICE_NAME), at: Date.now() };
+  await setMeta('deviceNames', names);
+  return names;
 }
 
 export async function countStore(name) {

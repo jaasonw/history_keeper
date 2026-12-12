@@ -19,8 +19,18 @@ import {
   cursorEach,
   putContent,
   contentToExport,
+  getDeviceNames,
 } from './db.js';
-import { isValidRecord, urlHashMatches, forExport, urlHash, hostOf, isArchivable } from './record.js';
+import {
+  isValidRecord,
+  urlHashMatches,
+  forExport,
+  urlHash,
+  hostOf,
+  isArchivable,
+  cleanDeviceNames,
+  mergeDeviceNames,
+} from './record.js';
 import { isBlocked } from './blocklist.js';
 import { gunzip, toBase64, fromBase64, MAX_TEXT_CHARS } from './content.js';
 
@@ -42,6 +52,11 @@ const CONTENT_EXPORT_BATCH = 2_000;
 // approach this. It is a bound on what a hostile or corrupt shard can make this device
 // decompress, in the spirit of isValidRecord's 500-character title cap.
 const MAX_CONTENT_LINE = 256 * 1024;
+
+// Device names: one small JSON file per device, rewritten whole, never appended. `.json`
+// keeps it out of both importers above, including those of older builds.
+const NAMES_FILE_RE = /^(.+)-names\.json$/;
+const MAX_NAMES_FILE = 64 * 1024;
 
 // -------------------------------------------------------------------- folder handle
 
@@ -411,12 +426,59 @@ export async function mergeContentLine(rec) {
   return putContent(rec.urlHash, rec.url, decoded, rec.capturedAt, { local: false });
 }
 
+// ---------------------------------------------------------------------- device names
+
+/**
+ * Merge every peer's names file into ours, then publish ours if it changed.
+ *
+ * Each device writes only `<deviceId>-names.json` (invariant 4), and each publishes the
+ * whole merged map rather than only its own label, so a name set on one machine reaches
+ * the others even when they never sync at the same time as it.
+ */
+export async function syncNames(handle) {
+  const dir = await syncFolder(handle);
+  const deviceId = await getMeta('deviceId');
+  let names = await getDeviceNames();
+  let namesChanged = false;
+
+  for await (const [filename, entry] of dir.entries()) {
+    const match = NAMES_FILE_RE.exec(filename);
+    if (!match || entry.kind !== 'file' || match[1] === deviceId) continue;
+    let parsed;
+    try {
+      const file = await entry.getFile();
+      if (file.size > MAX_NAMES_FILE) continue;
+      parsed = JSON.parse(await file.text());
+    } catch {
+      // A cloud client mid-download leaves a truncated file; the next sync reads it whole.
+      continue;
+    }
+    const merged = mergeDeviceNames(names, cleanDeviceNames(parsed?.names, Date.now()));
+    names = merged.names;
+    namesChanged ||= merged.changed;
+  }
+
+  if (namesChanged) await setMeta('deviceNames', names);
+
+  // Rewritten only when it differs, so a quiet folder is not re-uploaded every sync.
+  const body = JSON.stringify({ deviceId, names });
+  if (body !== (await getMeta('namesExported', ''))) {
+    const fileHandle = await dir.getFileHandle(`${deviceId}-names.json`, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(body);
+    await writable.close();
+    await setMeta('namesExported', body);
+  }
+  return { namesChanged };
+}
+
 export async function syncNow(handle, onProgress) {
   const exported = await exportDelta(handle);
   const imported = await importAll(handle, onProgress);
   const contentOut = await exportContent(handle);
   const contentIn = await importContent(handle);
-  return { ...exported, ...imported, ...contentOut, ...contentIn };
+  const names = await syncNames(handle);
+  return { ...exported, ...imported, ...contentOut, ...contentIn, ...names };
 }
 
 // ------------------------------------------------------- manual snapshot and import
