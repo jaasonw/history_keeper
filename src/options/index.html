@@ -20,6 +20,7 @@
         resize: vertical;
       }
       .syntax { font-size: 12px; color: var(--muted); }
+      #rescan-progress { width: 100%; margin-top: 12px; accent-color: var(--accent); }
       .switch { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; }
       .switch input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
       .syntax td { padding: 2px 14px 2px 0; vertical-align: top; }
@@ -153,6 +154,7 @@
           <button id="sweep">Sweep Chrome history now</button>
           <button id="rebackfill">Re-scan all Chrome history</button>
         </div>
+        <progress id="rescan-progress" hidden></progress>
         <p class="muted small" id="maintenance-status"></p>
       </section>
     </div>

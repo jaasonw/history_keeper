@@ -25,7 +25,37 @@ async function load() {
   const complete = await getMeta('backfillComplete', false);
   $('maintenance-detail').textContent =
     `${nf.format(visits)} visits across ${nf.format(pages)} pages. ` +
-    (complete ? 'Initial import complete.' : `Initial import running: ${nf.format(pending)} pages queued.`);
+    (complete ? 'Initial import complete.' : `Import running: ${nf.format(pending)} pages queued.`);
+  if (!complete) watchRescan();
+}
+
+// The worker drains the queue one chunk a minute, so a re-scan of a large history takes
+// minutes; follow it here rather than sending the user to another page to see it.
+let rescanTimer = null;
+function watchRescan() {
+  if (rescanTimer) return;
+  const bar = $('rescan-progress');
+  const tick = async () => {
+    const total = await getMeta('backfillTotal', 0);
+    const done = await getMeta('backfillDone', 0);
+    if (await getMeta('backfillComplete', false)) {
+      clearInterval(rescanTimer);
+      rescanTimer = null;
+      bar.hidden = true;
+      $('maintenance-status').textContent =
+        `Re-scan finished: ${nf.format(total)} pages read. With a sync folder connected, the ` +
+        'dashboard now re-reads the other devices\' files on its next sync.';
+      await load();
+      return;
+    }
+    bar.hidden = false;
+    bar.max = Math.max(total, 1);
+    bar.value = done;
+    $('maintenance-status').textContent =
+      `Re-scanning: ${nf.format(done)} of ${nf.format(total)} pages. You can close this page; it carries on.`;
+  };
+  rescanTimer = setInterval(tick, 2000);
+  tick();
 }
 
 // ------------------------------------------------------------------ page text
@@ -200,10 +230,8 @@ $('rebackfill').addEventListener('click', async () => {
   // Safe to repeat at any time: re-reading a visit that is already archived is a no-op.
   $('maintenance-status').textContent = 'Queueing every URL Chrome still remembers…';
   const response = await chrome.runtime.sendMessage({ type: 'restartBackfill' });
-  $('maintenance-status').textContent = response?.error
-    ? `Re-scan failed: ${response.error}`
-    : 'Re-scan started. Progress shows on the dashboard.';
-  await load();
+  if (response?.error) $('maintenance-status').textContent = `Re-scan failed: ${response.error}`;
+  else await load();
 });
 
 load();

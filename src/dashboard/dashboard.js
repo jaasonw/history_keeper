@@ -23,6 +23,7 @@ import {
 const PAGE_SIZE = 100;
 const AUTO_SYNC_MS = 5 * 60 * 1000;
 const TYPING_DEBOUNCE_MS = 140;
+const BACKFILL_CHECK_MS = 10_000;
 
 const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat();
@@ -487,10 +488,29 @@ async function refreshBackfillBanner() {
 
   const total = await getMeta('backfillTotal', 0);
   const done = await getMeta('backfillDone', 0);
-  banner('backfill-banner', `Importing existing Chrome history: ${nf.format(done)} of ${nf.format(total)} pages`, {
+  banner('backfill-banner', `Reading Chrome history: ${nf.format(done)} of ${nf.format(total)} pages`, {
     progress: { max: Math.max(total, 1), value: done },
   });
   return true;
+}
+
+let backfillTimer = null;
+
+/** While a backfill or re-scan runs, keep the banner and counters moving. */
+async function watchBackfill() {
+  if (backfillTimer || !(await refreshBackfillBanner())) return;
+  backfillTimer = setInterval(async () => {
+    const running = await refreshBackfillBanner();
+    invalidatePageCache(); // pages are streaming in behind us
+    await renderStats();
+    if (running) return;
+    clearInterval(backfillTimer);
+    backfillTimer = null;
+    await runSearch(state.page);
+    // The run ends by dropping the peer shard bookmarks, so a sync now reads every peer
+    // shard again and restores real device ids without waiting for the 5-minute timer.
+    if (state.dirUsable) await doSync();
+  }, 2000);
 }
 
 async function refreshSnapshotBanner() {
@@ -650,18 +670,9 @@ async function init() {
   await refreshSyncPanel();
   await refreshSnapshotBanner();
 
-  // While the backfill runs, keep the banner and counters moving.
-  if (await refreshBackfillBanner()) {
-    const timer = setInterval(async () => {
-      const running = await refreshBackfillBanner();
-      invalidatePageCache(); // pages are streaming in behind us
-      await renderStats();
-      if (!running) {
-        clearInterval(timer);
-        await runSearch(state.page);
-      }
-    }, 2000);
-  }
+  await watchBackfill();
+  // A re-scan can start from the options page while this tab is open.
+  setInterval(watchBackfill, BACKFILL_CHECK_MS);
 
   // The dashboard is the only context that can touch the sync folder, so it syncs on
   // open and then on a timer for as long as the tab stays around.
