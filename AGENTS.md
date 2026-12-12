@@ -94,8 +94,10 @@ Break one and duplicates or merge conflicts follow. Each has a test.
    reach them. Derived, device-local, re-creatable state gets its own database instead;
    that is what `historykeeper-content` is.
 
-A blank title may later be filled in (strictly empty → non-empty), which is the one
-exception to 1 and is itself load-bearing. See ARCHITECTURE.md §3.
+A blank title may later be filled in (strictly empty → non-empty), which is the
+exception to 1 and is itself load-bearing. See ARCHITECTURE.md §3. A `deviceId` of
+`'chrome-sync'` (a visit Chrome Sync copied in) may likewise be replaced by a real id,
+and nothing else may be. See ARCHITECTURE.md §2.
 
 ## Layout
 

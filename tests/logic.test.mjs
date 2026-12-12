@@ -139,6 +139,64 @@ await test('localSeq is assigned locally and withheld on import', async () => {
   assert.equal(seen.length, 3);
 });
 
+await test('a Chrome Sync tag yields to the real device id, and only that tag does', async () => {
+  const synced = await mk('https://cs.test/a', 'A', 4, record.CHROME_SYNC_DEVICE);
+  await db.putVisits([synced], { assignLocalSeq: true });
+  await db.putVisits([{ ...synced, deviceId: 'devB' }], { assignLocalSeq: false });
+  const conn = await db.openDb();
+  const get = (id) => db.reqToPromise(conn.transaction('visits').objectStore('visits').get(id));
+  assert.equal((await get(synced.id)).deviceId, 'devB');
+
+  await db.putVisits([{ ...synced, deviceId: 'devC' }], { assignLocalSeq: false });
+  assert.equal((await get(synced.id)).deviceId, 'devB', 'a real id is never replaced');
+
+  assert.equal(record.visitDevice({ isLocal: false }, DEVICE), record.CHROME_SYNC_DEVICE);
+  assert.equal(record.visitDevice({ isLocal: true }, DEVICE), DEVICE);
+  assert.equal(record.visitDevice({}, DEVICE), DEVICE, 'pre-115 visits carry no isLocal');
+  assert.equal(record.visitDevice(null, DEVICE), DEVICE);
+  await db.deleteVisit(synced.id); // later tests count the archive
+});
+
+await test('a re-scan retags a local row as Chrome Sync, never a peer row', async () => {
+  const own = await mk('https://cs.test/own', 'Own', 5);
+  const peer = await mk('https://cs.test/peer', 'Peer', 5, 'devB');
+  await db.putVisits([own], { assignLocalSeq: true });
+  await db.putVisits([peer], { assignLocalSeq: false });
+
+  const sync = (r) => ({ ...r, deviceId: record.CHROME_SYNC_DEVICE });
+  await db.putVisits([sync(own), sync(peer)], { assignLocalSeq: true });
+  const conn = await db.openDb();
+  const get = (id) => db.reqToPromise(conn.transaction('visits').objectStore('visits').get(id));
+  assert.equal((await get(own.id)).deviceId, record.CHROME_SYNC_DEVICE);
+  assert.equal((await get(peer.id)).deviceId, 'devB');
+
+  // A local write cannot undo the repair, and an import cannot make one.
+  await db.putVisits([own], { assignLocalSeq: true });
+  assert.equal((await get(own.id)).deviceId, record.CHROME_SYNC_DEVICE);
+  await db.putVisits([sync(peer)], { assignLocalSeq: false });
+  assert.equal((await get(peer.id)).deviceId, 'devB');
+
+  await db.deleteVisit(own.id);
+  await db.deleteVisit(peer.id);
+});
+
+await test('forgetVisitShardBookmarks clears visit shards only', async () => {
+  const conn = await db.openDb();
+  let tx = conn.transaction('imports', 'readwrite');
+  tx.objectStore('imports').put({ filename: 'devB-2026-12.ndjson', bytesConsumed: 9 });
+  tx.objectStore('imports').put({ filename: 'devB-content-001.jsonl', bytesConsumed: 9 });
+  await db.txDone(tx);
+
+  await db.forgetVisitShardBookmarks();
+  const left = await db.reqToPromise(conn.transaction('imports').objectStore('imports').getAllKeys());
+  assert.ok(!left.includes('devB-2026-12.ndjson'));
+  assert.ok(left.includes('devB-content-001.jsonl'));
+
+  tx = conn.transaction('imports', 'readwrite');
+  tx.objectStore('imports').delete('devB-content-001.jsonl');
+  await db.txDone(tx);
+});
+
 await test('an imported record carrying a poisoned localSeq has it stripped, not kept', async () => {
   // A hand-edited or corrupted shard line could include a localSeq field. If putVisits
   // kept it, this device would believe it already exported that sequence number and
@@ -205,6 +263,25 @@ await test('deleteVisit decrements the rollup and removes empty pages', async ()
 });
 
 console.log('\nsearch.js');
+
+await test('collapseRuns folds back-to-back variants and nothing else', async () => {
+  const v = (id, title, visitTime, extra = {}) =>
+    ({ id, title, visitTime, host: 'h.test', deviceId: 'd', ...extra });
+  const min = 60_000;
+  const runs = search.collapseRuns([
+    v('a', 'Video', 10 * min),
+    v('b', 'Video', 9 * min), // variant URL a minute older
+    v('c', 'Video', 8 * min), // chained: within the gap of b, not of a
+    v('d', 'Video', 4 * min), // past the gap
+    v('e', 'Video', 4 * min, { deviceId: 'other' }),
+    v('f', '', 3 * min),
+    v('g', '', 3 * min),
+    v('h', 'Other', 3 * min),
+  ]);
+  assert.deepEqual(runs.map((r) => r.ids), [['a', 'b', 'c'], ['d'], ['e'], ['f'], ['g'], ['h']]);
+  assert.equal(runs[0].visitCount, 3);
+  assert.equal(runs[0].id, 'a', 'the newest visit represents the run');
+});
 
 await test('results come back newest first', async () => {
   const { rows } = await search.query({ limit: 10 });

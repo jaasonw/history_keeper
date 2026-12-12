@@ -454,3 +454,40 @@ export async function deviceBreakdown() {
     .map(([id, count]) => ({ id, count }))
     .sort((a, b) => b.count - a.count);
 }
+
+const RUN_GAP_MS = 2 * 60 * 1000;
+
+/**
+ * Fold back-to-back visits of one title, host and device into a single row, for display.
+ *
+ * Chrome's history page shows a URL once per day and hides redirect hops; the extension
+ * API exposes neither the redirect qualifier nor that view, so a raw time list repeats
+ * what Chrome shows once — YouTube's `&pp=` variant, a tracking-parameter redirect. The
+ * archive keeps every visit; only the list folds them. An empty title never folds: it
+ * says nothing about whether two pages are the same.
+ *
+ * @param {object[]} rows  Visit rows, newest first, as query() returns them.
+ * @returns {object[]} The newest row of each run, with `ids` and `visitCount` added.
+ */
+export function collapseRuns(rows) {
+  const out = [];
+  let last = null;
+  for (const row of rows) {
+    if (
+      last &&
+      row.title &&
+      row.title === last.title &&
+      row.host === last.host &&
+      row.deviceId === last.deviceId &&
+      last.oldest - row.visitTime <= RUN_GAP_MS
+    ) {
+      last.ids.push(row.id);
+      last.visitCount++;
+      last.oldest = row.visitTime;
+      continue;
+    }
+    last = { ...row, ids: [row.id], visitCount: 1, oldest: row.visitTime };
+    out.push(last);
+  }
+  return out;
+}

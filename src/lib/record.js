@@ -3,6 +3,18 @@
 const ARCHIVABLE_SCHEMES = new Set(['http:', 'https:', 'ftp:', 'file:']);
 
 /**
+ * deviceId for a visit Chrome Sync brought in from another machine (VisitItem.isLocal
+ * false). Chrome does not say which machine, and tagging it with this device's id would
+ * claim it. The real id, when that machine's shard arrives, replaces it (putVisits).
+ */
+export const CHROME_SYNC_DEVICE = 'chrome-sync';
+
+/** isLocal is absent before Chrome 115; treat that as local, as every visit was. */
+export function visitDevice(visit, deviceId) {
+  return visit?.isLocal === false ? CHROME_SYNC_DEVICE : deviceId;
+}
+
+/**
  * First 16 hex chars (8 bytes) of SHA-256(url). Collision odds across even a few
  * million URLs are negligible, and short keys keep the composite visit id compact.
  */

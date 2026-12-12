@@ -1,11 +1,13 @@
 import { getMeta, setMeta, deleteVisit, deletePage } from '../lib/db.js';
 import { initTheme, mountThemeToggle } from '../lib/theme.js';
+import { CHROME_SYNC_DEVICE } from '../lib/record.js';
 import {
   query,
   relevanceQuery,
   stats,
   deviceBreakdown,
   invalidatePageCache,
+  collapseRuns,
 } from '../lib/search.js';
 import {
   chooseDirectory,
@@ -34,7 +36,19 @@ const state = {
   // one the user triggered afterwards by typing another character.
   generation: 0,
   sortTouched: false,
+  thisDevice: '',
+  thisLabel: '',
+  // Nicknames for peers, set here and kept here: a device's own label never leaves it,
+  // so nothing synced can name another machine.
+  deviceNames: {},
 };
+
+function deviceName(id) {
+  if (id && id === state.thisDevice) return state.thisLabel || 'this device';
+  if (state.deviceNames[id]) return state.deviceNames[id];
+  if (id === CHROME_SYNC_DEVICE) return 'via Chrome Sync';
+  return id || 'unknown device';
+}
 
 // ------------------------------------------------------------------ utilities
 
@@ -212,7 +226,7 @@ async function runSearch(page = 0) {
   if (generation !== state.generation) return;
 
   const elapsed = Math.round(performance.now() - started);
-  renderRows(result.rows, sort);
+  renderRows(sort === 'relevance' ? result.rows : collapseRuns(result.rows), sort);
 
   if (!result.rows.length) {
     $('result-summary').textContent = state.filters.text
@@ -319,14 +333,26 @@ function renderRows(rows, sort) {
     const actions = document.createElement('div');
     actions.className = 'row-actions';
 
-    // A relevance row stands for a whole page, so it shows how often that page was
-    // visited and its ✕ removes every visit to it.
-    if (sort === 'relevance' && row.visitCount > 1) {
+    // A relevance row stands for a whole page and a time row for a run of folded visits
+    // (collapseRuns); either way the count says how many, and ✕ removes all of them.
+    if (row.visitCount > 1) {
       const visits = document.createElement('span');
       visits.className = 'visit-count';
       visits.textContent = `${nf.format(row.visitCount)}×`;
-      visits.title = `${nf.format(row.visitCount)} visits to this page`;
+      visits.title =
+        sort === 'relevance'
+          ? `${nf.format(row.visitCount)} visits to this page`
+          : `${nf.format(row.visitCount)} visits in a row to this page or a variant of its address`;
       actions.append(visits);
+    }
+
+    // A page row can span several devices, so only a visit row names one.
+    if (sort !== 'relevance') {
+      const device = document.createElement('span');
+      device.className = 'visit-count';
+      device.textContent = deviceName(row.deviceId);
+      device.title = `Captured on device ${row.deviceId || 'unknown'}`;
+      actions.append(device);
     }
 
     const remove = document.createElement('button');
@@ -335,14 +361,16 @@ function renderRows(rows, sort) {
     remove.title =
       sort === 'relevance'
         ? 'Delete this page and all its visits from the archive'
-        : 'Delete this visit from the archive';
+        : row.ids.length > 1
+          ? `Delete these ${row.ids.length} visits from the archive`
+          : 'Delete this visit from the archive';
     // The visible label is '✕', which screen readers don't announce usefully — reuse
     // the descriptive title text as the accessible name instead of writing a second one.
     remove.setAttribute('aria-label', remove.title);
     remove.addEventListener('click', async () => {
       try {
         if (sort === 'relevance') await deletePage(row.urlHash);
-        else await deleteVisit(row.id);
+        else for (const id of row.ids) await deleteVisit(id);
         invalidatePageCache();
         li.remove();
         await renderStats();
@@ -577,13 +605,32 @@ $('load-devices').addEventListener('click', async () => {
   button.disabled = true;
   button.textContent = 'Counting…';
   const rows = await deviceBreakdown();
-  const thisDevice = await getMeta('deviceId');
   const list = $('devices');
   list.replaceChildren();
   for (const { id, count } of rows) {
     const li = document.createElement('li');
-    const name = document.createElement('span');
-    name.textContent = id === thisDevice ? `${id} (this device)` : id || '(unknown)';
+    const own = id === state.thisDevice;
+    const name = document.createElement('input');
+    name.type = 'text';
+    name.maxLength = 40;
+    name.placeholder = own ? 'this device' : deviceName(id);
+    name.value = own ? state.thisLabel : state.deviceNames[id] || '';
+    name.title = `Device ${id || 'unknown'}`;
+    name.setAttribute('aria-label', `Nickname for device ${id || 'unknown'}`);
+    name.disabled = !id;
+    name.addEventListener('change', async () => {
+      const value = name.value.trim();
+      // The own row is the same label the options page edits, so the two stay one value.
+      if (own) {
+        state.thisLabel = value;
+        await setMeta('deviceLabel', value);
+      } else {
+        if (value) state.deviceNames[id] = value;
+        else delete state.deviceNames[id];
+        await setMeta('deviceNames', state.deviceNames);
+      }
+      await runSearch(state.page);
+    });
     const badge = document.createElement('span');
     badge.className = 'count';
     badge.textContent = nf.format(count);
@@ -601,7 +648,10 @@ initTheme();
 
 async function init() {
   await mountThemeToggle($('theme'));
-  $('device-badge').textContent = (await getMeta('deviceId')) || '…';
+  state.thisDevice = (await getMeta('deviceId')) || '';
+  state.thisLabel = (await getMeta('deviceLabel', '')) || '';
+  state.deviceNames = (await getMeta('deviceNames', {})) || {};
+  $('device-badge').textContent = state.thisDevice || '…';
 
   await renderStats();
   await runSearch(0);

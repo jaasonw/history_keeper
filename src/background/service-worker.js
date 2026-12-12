@@ -29,8 +29,9 @@ import {
   cursorEach,
   putContent,
   evictContent,
+  forgetVisitShardBookmarks,
 } from '../lib/db.js';
-import { makeRecord, isArchivable, hostOf, urlHash } from '../lib/record.js';
+import { makeRecord, isArchivable, hostOf, urlHash, visitDevice } from '../lib/record.js';
 import { isBlocked } from '../lib/blocklist.js';
 import { TEXT_ORIGINS } from '../lib/content.js';
 
@@ -122,7 +123,7 @@ async function captureVisit(item) {
     title: item.title,
     visitTime: latest ? latest.visitTime : item.lastVisitTime ?? Date.now(),
     transition: latest?.transition,
-    deviceId: await getDeviceId(),
+    deviceId: visitDevice(latest, await getDeviceId()),
   });
   await putVisits([record], { assignLocalSeq: true });
 
@@ -202,7 +203,7 @@ async function sweep() {
           title: item.title,
           visitTime: visit.visitTime,
           transition: visit.transition,
-          deviceId,
+          deviceId: visitDevice(visit, deviceId),
         }),
       );
     }
@@ -293,7 +294,7 @@ async function runBackfillChunk() {
             title: row.title,
             visitTime: visit.visitTime,
             transition: visit.transition,
-            deviceId,
+            deviceId: visitDevice(visit, deviceId),
           }),
         );
       }
@@ -312,6 +313,9 @@ async function runBackfillChunk() {
 async function finishBackfill() {
   await chrome.alarms.clear(BACKFILL_ALARM);
   await setManyMeta({ backfillComplete: true, backfillFinishedAt: Date.now() });
+  // After the whole run, not at its start: a sync mid-run would re-read the shards
+  // before the visits still queued had been retagged, and the chance would be spent.
+  await forgetVisitShardBookmarks();
 }
 
 // ----------------------------------------------------------------------- page text

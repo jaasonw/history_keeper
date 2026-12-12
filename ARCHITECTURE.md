@@ -82,7 +82,8 @@ A `content` row, in the second database:
 | Key | Written by | Meaning |
 |---|---|---|
 | `deviceId` | worker `getDeviceId()` | 8 hex chars from `crypto.randomUUID()`. Minted once, never changes. Names this device's shards. |
-| `deviceLabel` | options page | Cosmetic only. Never leaves the device. |
+| `deviceLabel` | options page, dashboard device list | Cosmetic only. Never leaves the device. |
+| `deviceNames` | dashboard device list | `{ deviceId: nickname }` for peers. Cosmetic, local, never synced. |
 | `seqCounter` | `putVisits`, `backfillTitle` | Monotonic counter behind `localSeq`. |
 | `lastSweepTime` | `sweep()`, `handleInstalled()` | Start of the next sweep window (minus the overlap). |
 | `lastSweepAdded` | `sweep()` | Diagnostic only. |
@@ -129,6 +130,20 @@ edit made elsewhere.
 ## 2. Capture paths
 
 All four run in the service worker, all four funnel into `putVisits(..., { assignLocalSeq: true })`.
+
+`chrome.history` also holds visits Chrome Sync copied in from the user's other machines.
+`getVisits()` marks those `isLocal: false`, and every visit path tags them
+`deviceId: 'chrome-sync'` (`visitDevice()` in `record.js`) instead of this device's id,
+which would claim them. When the shard of the machine that made the visit arrives, its
+real id replaces the tag in `putVisits` (imports only) — the only field besides a blank
+title that an existing visit may gain, and like the title it only fills a gap.
+
+Builds before this tagged synced visits with this device's id. A local read that finds
+`isLocal: false` for a row this device captured (it has `localSeq`) retags it
+`'chrome-sync'`, so **Re-scan all Chrome history** repairs the archive. `finishBackfill`
+then drops the bookmarks of peer visit shards (`.ndjson`, not content), so the next sync
+re-reads them and the real ids arrive. Peers that imported the wrong id keep it, and a
+peer's shard written by an old build can still name the wrong device.
 
 ### 2.1 `chrome.history.onVisited` — real time
 
@@ -390,7 +405,13 @@ bug.
 - `relevanceQuery()` — one row per **page**, best match first. What you want while typing.
   The ✕ on such a row deletes the whole page.
 - `query()` — one row per **visit**, newest first, cursoring the `visitTime` index
-  backwards. What you want while browsing. The ✕ deletes one visit.
+  backwards. What you want while browsing. The dashboard then passes the page through
+  `collapseRuns()`, which folds back-to-back visits sharing a non-empty title, host and
+  device, each within 2 minutes of the next, into one row with an `N×` chip. Chrome's own
+  history page shows a URL once per day and hides redirect hops, and the extension API
+  exposes neither, so without the fold a YouTube `&pp=` variant or a tracking redirect
+  shows twice. Display only: the archive keeps every visit. The ✕ deletes every visit in
+  the row.
 
 Both accept `{ text, host, from, to, limit, offset }`. `relevanceQuery` does a cheap
 in-memory range rejection against `page.firstSeen`/`lastSeen` before paying for
@@ -629,7 +650,8 @@ above.
 
 1. `sweep()` sometimes sets `lastSweepTime` to an *older* value than `now` — that is the
    truncation guard (§2.2).
-2. `putVisits` refuses to overwrite a non-empty title with a different one (§3).
+2. `putVisits` refuses to overwrite a non-empty title with a different one (§3). It does
+   overwrite a `deviceId` of `'chrome-sync'` with a real one, and nothing else (§2).
 3. `importAll` skips a whole file when the new bytes contain no newline (invariant 6).
 4. `openDb()` nulls its own cached promise on rejection, so one transient `onblocked`
    does not wedge every later call in that context for the rest of its life.

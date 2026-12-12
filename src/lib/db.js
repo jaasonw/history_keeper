@@ -5,7 +5,7 @@
 // here may touch chrome.* APIs, so it stays usable from both contexts.
 
 import { gzip, gunzip, normaliseText, tokenise } from './content.js';
-import { hostOf } from './record.js';
+import { hostOf, CHROME_SYNC_DEVICE } from './record.js';
 
 export const DB_NAME = 'historykeeper';
 export const DB_VERSION = 1;
@@ -179,6 +179,30 @@ export async function putVisits(records, { assignLocalSeq = false } = {}) {
           pages.put(stale);
         }
       }
+      // A visit first seen through Chrome Sync has no real origin yet; the shard of the
+      // device that made it is the first record able to name one. Like the title, this
+      // only fills a gap and never replaces a real value. Imports only: a local read of
+      // the same visit has already said it was not made here.
+      if (
+        !assignLocalSeq &&
+        existing.deviceId === CHROME_SYNC_DEVICE &&
+        rec.deviceId &&
+        rec.deviceId !== CHROME_SYNC_DEVICE
+      ) {
+        existing.deviceId = rec.deviceId;
+        visits.put(existing);
+      } else if (
+        // Repair for builds that tagged Chrome Sync visits with this device's id. Only a
+        // local read can say a visit was not local, and only a locally captured row
+        // (localSeq) holds this device's id, so a peer's record is never touched.
+        assignLocalSeq &&
+        rec.deviceId === CHROME_SYNC_DEVICE &&
+        existing.localSeq !== undefined &&
+        existing.deviceId !== CHROME_SYNC_DEVICE
+      ) {
+        existing.deviceId = CHROME_SYNC_DEVICE;
+        visits.put(existing);
+      }
       continue;
     }
 
@@ -267,6 +291,21 @@ export async function backfillTitle(urlHash, title) {
 
   await txDone(tx);
   return patched;
+}
+
+/**
+ * Make the next import re-read every peer's visit shard from the start. Dedupe makes the
+ * re-read safe; it is what lets a visit retagged 'chrome-sync' by a re-scan pick up its
+ * real device id from a shard already consumed. Content shards keep their bookmarks:
+ * they carry no device id and are far more expensive to re-read.
+ */
+export async function forgetVisitShardBookmarks() {
+  const db = await openDb();
+  const tx = db.transaction('imports', 'readwrite');
+  await cursorEach(tx.objectStore('imports'), null, 'next', (row, cursor) => {
+    if (row.filename.endsWith('.ndjson')) cursor.delete();
+  });
+  await txDone(tx);
 }
 
 /** Delete a single visit and decrement (or remove) its page rollup. */
