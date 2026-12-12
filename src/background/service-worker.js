@@ -31,7 +31,7 @@ import {
   evictContent,
   forgetVisitShardBookmarks,
 } from '../lib/db.js';
-import { makeRecord, isArchivable, hostOf, urlHash, visitDevice } from '../lib/record.js';
+import { makeRecord, isArchivable, hostOf, urlHash, visitDevice, isReload } from '../lib/record.js';
 import { isBlocked } from '../lib/blocklist.js';
 import { TEXT_ORIGINS } from '../lib/content.js';
 
@@ -117,6 +117,7 @@ async function captureVisit(item) {
   } catch {
     // URL was removed between the event and the lookup.
   }
+  if (isReload(latest)) return;
 
   const record = await makeRecord({
     url: item.url,
@@ -196,7 +197,7 @@ async function sweep() {
       continue;
     }
     for (const visit of visits) {
-      if (visit.visitTime < since || visit.visitTime > now) continue;
+      if (visit.visitTime < since || visit.visitTime > now || isReload(visit)) continue;
       records.push(
         await makeRecord({
           url: item.url,
@@ -288,6 +289,7 @@ async function runBackfillChunk() {
         continue;
       }
       for (const visit of visits) {
+        if (isReload(visit)) continue;
         records.push(
           await makeRecord({
             url: row.url,

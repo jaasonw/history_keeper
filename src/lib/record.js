@@ -63,6 +63,15 @@ export function mergeDeviceNames(local, incoming) {
   return { names, changed };
 }
 
+/**
+ * Chrome gives session restore and Reopen closed tab the same 'reload' transition as F5,
+ * and the API offers nothing to tell them apart. None of them is a new visit to a page,
+ * and restore alone re-adds every open tab on each browser start, so none is archived.
+ */
+export function isReload(visit) {
+  return visit?.transition === 'reload';
+}
+
 /** isLocal is absent before Chrome 115; treat that as local, as every visit was. */
 export function visitDevice(visit, deviceId) {
   return visit?.isLocal === false ? CHROME_SYNC_DEVICE : deviceId;

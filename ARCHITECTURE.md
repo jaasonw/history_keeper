@@ -132,6 +132,12 @@ edit made elsewhere.
 
 All four run in the service worker, all four funnel into `putVisits(..., { assignLocalSeq: true })`.
 
+**Visits with transition `'reload'` are never archived** (`isReload()` in `record.js`, checked
+in `captureVisit`, `sweep` and `runBackfillChunk`). Chrome uses that one transition for F5,
+session restore and Reopen closed tab, and the API cannot tell them apart; restore alone
+would re-add every open tab on each browser start. Reloads already archived, and any that
+arrive in a shard from an older build, are kept.
+
 `chrome.history` also holds visits Chrome Sync copied in from the user's other machines.
 `getVisits()` marks those `isLocal: false`, and every visit path tags them
 `deviceId: 'chrome-sync'` (`visitDevice()` in `record.js`) instead of this device's id,
